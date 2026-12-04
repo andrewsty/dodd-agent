@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace Dodd.Work;
 
 public sealed class SyncFile
@@ -9,97 +11,118 @@ public sealed class SyncFile
     public bool Deleted { get; set; }
 }
 
+/// <summary>一个文件现在的样子：内容哈希。By 是最近一次由 AI 改它时的提交人，没有就空。</summary>
+public sealed class FileState
+{
+    public string Path { get; set; } = "";
+    public string Hash { get; set; } = "";
+    public long Size { get; set; }
+    public string By { get; set; }
+}
+
+/// <summary>
+/// 开放目录在协作服务和开发机之间的同步，按内容哈希比较，不看修改时间。
+/// 这里只管列出、读出、写入和删除；谁新谁旧、有没有冲突，由协作服务对照上次同步时的基线来定。
+/// </summary>
 public static class TreeSync
 {
     public const long MaxBytes = 50L * 1024 * 1024;
 
-    public static List<SyncFile> List(string repo, IEnumerable<string> roots)
+    public static List<FileState> State(string repo, IEnumerable<string> roots)
     {
-        var list = new List<SyncFile>();
-        if (string.IsNullOrEmpty(repo) || !Directory.Exists(repo))
-            return list;
-        foreach (string root in NormRoots(roots))
+        var list = new List<FileState>();
+        foreach (string full in Walk(repo, roots))
         {
-            string full = Path.Combine(repo, root.Replace('/', Path.DirectorySeparatorChar));
-            if (!Directory.Exists(full))
+            string rel = Path.GetRelativePath(repo, full).Replace('\\', '/');
+            var info = new FileInfo(full);
+            if (info.Length > MaxBytes)
                 continue;
-            foreach (string file in Directory.EnumerateFiles(full, "*", SearchOption.AllDirectories))
-            {
-                string rel = Path.GetRelativePath(repo, file).Replace('\\', '/');
-                if (Skip(rel))
-                    continue;
-                var info = new FileInfo(file);
-                if (info.Length > MaxBytes)
-                    continue;
-                list.Add(Read(file, rel, new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeSeconds()));
-            }
+            string hash;
+            try { hash = HashFile(full); }
+            catch (IOException) { continue; }
+            list.Add(new FileState { Path = rel, Hash = hash, Size = info.Length });
         }
         return list;
     }
 
-    /// <summary>
-    /// 按修改时间把对方的文件合并进来。被覆盖的内容先备份。
-    /// pullUnseen 为真时，把对方没带来、本仓库更新的文件一并返回。
-    /// </summary>
-    public static List<SyncFile> Apply(string repo, IReadOnlyList<SyncFile> incoming, IEnumerable<string> roots, bool pullUnseen)
+    public static List<SyncFile> Get(string repo, IEnumerable<string> paths, IEnumerable<string> roots)
     {
-        var back = new List<SyncFile>();
         var allowed = NormRoots(roots);
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var list = new List<SyncFile>();
+        foreach (string raw in paths ?? Array.Empty<string>())
+        {
+            string rel = Kinds.Clean(raw);
+            if (!Allowed(rel, allowed) || !RepoFiles.Inside(repo, rel, out string full) || !File.Exists(full))
+                continue;
+            var info = new FileInfo(full);
+            if (info.Length > MaxBytes)
+                continue;
+            list.Add(Read(full, rel, new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeSeconds()));
+        }
+        return list;
+    }
+
+    /// <summary>写入和删除。被盖掉的旧内容先留到 .dodd-backup。</summary>
+    public static List<string> Put(string repo, IEnumerable<SyncFile> files, IEnumerable<string> deletes, IEnumerable<string> roots)
+    {
+        var allowed = NormRoots(roots);
+        var done = new List<string>();
+        string stamp = DateTimeOffset.Now.ToString("yyyyMMddHHmmss");
         Directory.CreateDirectory(repo);
-        foreach (SyncFile item in incoming ?? Array.Empty<SyncFile>())
+        foreach (SyncFile item in files ?? Array.Empty<SyncFile>())
         {
             string rel = Kinds.Clean(item?.Path);
-            if (!Allowed(rel, allowed) || item == null || item.Deleted)
+            if (item == null || !Allowed(rel, allowed) || !RepoFiles.Inside(repo, rel, out string full))
                 continue;
-            seen.Add(rel);
-            string full = Path.Combine(repo, rel.Replace('/', Path.DirectorySeparatorChar));
             byte[] data = Bytes(item);
             if (data == null || data.Length > MaxBytes)
                 continue;
             if (File.Exists(full))
             {
-                var info = new FileInfo(full);
-                long local = new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeSeconds();
                 byte[] have = File.ReadAllBytes(full);
-                if (Same(have, data))
+                if (have.AsSpan().SequenceEqual(data))
                     continue;
-                if (local > item.Mtime)
-                {
-                    back.Add(Read(full, rel, local));
-                    continue;
-                }
-                Backup(repo, rel, have);
+                Backup(repo, rel, have, stamp);
             }
-            string parent = Path.GetDirectoryName(full);
-            if (!string.IsNullOrEmpty(parent))
-                Directory.CreateDirectory(parent);
-            File.WriteAllBytes(full, data);
-            if (item.Mtime > 0)
-                File.SetLastWriteTimeUtc(full, DateTimeOffset.FromUnixTimeSeconds(item.Mtime).UtcDateTime);
+            Directory.CreateDirectory(Path.GetDirectoryName(full));
+            string tmp = full + ".dodd-tmp";
+            File.WriteAllBytes(tmp, data);
+            File.Move(tmp, full, true);
+            done.Add(rel);
         }
-        if (!pullUnseen)
-            return back;
-        foreach (SyncFile local in List(repo, allowed))
+        foreach (string raw in deletes ?? Array.Empty<string>())
         {
-            if (!seen.Contains(local.Path) && back.All(b => !string.Equals(b.Path, local.Path, StringComparison.OrdinalIgnoreCase)))
-                back.Add(local);
+            string rel = Kinds.Clean(raw);
+            if (!Allowed(rel, allowed) || !RepoFiles.Inside(repo, rel, out string full) || !File.Exists(full))
+                continue;
+            Backup(repo, rel, File.ReadAllBytes(full), stamp);
+            File.Delete(full);
+            done.Add(rel);
+            PruneEmpty(repo, Path.GetDirectoryName(full), allowed);
         }
-        return back;
+        return done;
     }
 
-    static SyncFile Read(string full, string rel, long mtime)
+    public static string HashBytes(byte[] data) => Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+
+    public static string HashFile(string full)
+    {
+        using var stream = File.OpenRead(full);
+        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+    }
+
+    public static SyncFile Read(string full, string rel, long mtime)
     {
         byte[] data = File.ReadAllBytes(full);
         var row = new SyncFile { Path = rel, Mtime = mtime };
-        if (IsText(data))
+        if (RepoFiles.LooksText(data) && IsUtf8(data))
             row.Text = System.Text.Encoding.UTF8.GetString(data);
         else
             row.Base64 = Convert.ToBase64String(data);
         return row;
     }
 
-    static byte[] Bytes(SyncFile item)
+    public static byte[] Bytes(SyncFile item)
     {
         if (!string.IsNullOrEmpty(item.Base64))
         {
@@ -111,48 +134,7 @@ public static class TreeSync
         return System.Text.Encoding.UTF8.GetBytes(item.Text);
     }
 
-    static void Backup(string repo, string rel, byte[] data)
-    {
-        string dir = Path.Combine(repo, ".dodd-backup", DateTimeOffset.Now.ToString("yyyyMMddHHmmss"));
-        string full = Path.Combine(dir, rel.Replace('/', Path.DirectorySeparatorChar));
-        Directory.CreateDirectory(Path.GetDirectoryName(full));
-        File.WriteAllBytes(full, data);
-    }
-
-    static bool Same(byte[] a, byte[] b)
-    {
-        if (a.Length != b.Length)
-            return false;
-        for (int i = 0; i < a.Length; i++)
-        {
-            if (a[i] != b[i])
-                return false;
-        }
-        return true;
-    }
-
-    static bool IsText(byte[] data)
-    {
-        int n = Math.Min(data.Length, 8000);
-        for (int i = 0; i < n; i++)
-        {
-            if (data[i] == 0)
-                return false;
-        }
-        return true;
-    }
-
-    static bool Skip(string rel)
-    {
-        foreach (string part in rel.Split('/'))
-        {
-            if (part is ".git" or ".dodd" or ".dodd-backup" or "bin" or "obj" or "node_modules")
-                return true;
-        }
-        return false;
-    }
-
-    static bool Allowed(string rel, List<string> roots)
+    public static bool Allowed(string rel, List<string> roots)
     {
         if (rel.Length == 0 || rel.Split('/').Any(p => p.Length == 0 || p == "." || p == ".."))
             return false;
@@ -161,7 +143,7 @@ public static class TreeSync
         return roots.Any(r => rel.Equals(r, StringComparison.OrdinalIgnoreCase) || rel.StartsWith(r + "/", StringComparison.OrdinalIgnoreCase));
     }
 
-    static List<string> NormRoots(IEnumerable<string> roots)
+    public static List<string> NormRoots(IEnumerable<string> roots)
     {
         var list = new List<string>();
         foreach (string root in roots ?? Array.Empty<string>())
@@ -171,5 +153,70 @@ public static class TreeSync
                 list.Add(clean);
         }
         return list;
+    }
+
+    static IEnumerable<string> Walk(string repo, IEnumerable<string> roots)
+    {
+        if (string.IsNullOrEmpty(repo) || !Directory.Exists(repo))
+            yield break;
+        foreach (string root in NormRoots(roots))
+        {
+            if (!RepoFiles.Inside(repo, root, out string dir) || !Directory.Exists(dir))
+                continue;
+            foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+            {
+                string rel = Path.GetRelativePath(repo, file).Replace('\\', '/');
+                if (Skip(rel) || rel.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) || rel.EndsWith(".dodd-tmp", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (new FileInfo(file).LinkTarget != null)
+                    continue;
+                yield return file;
+            }
+        }
+    }
+
+    static void Backup(string repo, string rel, byte[] data, string stamp)
+    {
+        string full = Path.Combine(repo, ".dodd-backup", stamp, rel.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(full));
+        File.WriteAllBytes(full, data);
+    }
+
+    static void PruneEmpty(string repo, string dir, List<string> roots)
+    {
+        string root = Path.GetFullPath(repo);
+        while (!string.IsNullOrEmpty(dir) && dir.StartsWith(root, StringComparison.Ordinal))
+        {
+            string rel = Path.GetRelativePath(root, dir).Replace('\\', '/');
+            if (roots.Any(r => r.Equals(rel, StringComparison.OrdinalIgnoreCase)) || !Directory.Exists(dir) || Directory.EnumerateFileSystemEntries(dir).Any())
+                return;
+            Directory.Delete(dir);
+            dir = Path.GetDirectoryName(dir);
+        }
+    }
+
+    static bool IsUtf8(byte[] data)
+    {
+        try
+        {
+            new System.Text.UTF8Encoding(false, true).GetString(data);
+            return true;
+        }
+        catch (System.Text.DecoderFallbackException)
+        {
+            return false;
+        }
+    }
+
+    static bool Skip(string rel)
+    {
+        foreach (string part in rel.Split('/'))
+        {
+            if (part is ".git" or ".dodd" or ".dodd-backup" or "bin" or "obj" or "node_modules")
+                return true;
+            if (part.StartsWith('.'))
+                return true;
+        }
+        return RepoFiles.Secret(rel);
     }
 }

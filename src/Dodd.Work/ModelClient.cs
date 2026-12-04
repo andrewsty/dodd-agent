@@ -27,6 +27,11 @@ public sealed class ModelRequest
     public string Model { get; set; } = "";
     public string System { get; set; } = "";
     public List<ModelTurn> Turns { get; set; } = new();
+    /// <summary>这一次最多回多少 token。0 表示按默认上限。</summary>
+    public int MaxTokens { get; set; }
+
+    /// <summary>一次回复的上限。改文件改用补丁之后，这个量够写完一轮改动。</summary>
+    public const int MaxOutput = 16000;
 }
 
 public sealed class ModelReply
@@ -36,13 +41,22 @@ public sealed class ModelReply
     public long Output { get; set; }
     public string Error { get; set; }
     public string Model { get; set; } = "";
+    /// <summary>回复写到上限被截断了。调用方要知道，不能把半截的改动当完整的落下。</summary>
+    public bool Truncated { get; set; }
 }
 
 public static class ModelClient
 {
+    public const string DefaultClaude = "claude-sonnet-5-5";
+
+    /// <summary>调模型用的连接。改代码和理解项目一次可能要好几分钟，不能用 3 分钟就断的那种。</summary>
+    public static HttpClient NewHttp() => new() { Timeout = TimeSpan.FromMinutes(20) };
+
     public static async Task<ModelReply> Complete(HttpClient http, ModelRequest req, CancellationToken ct)
     {
         req ??= new ModelRequest();
+        if (req.Model == "default")
+            req.Model = "";
         string provider = (req.Provider ?? "").Trim().ToLowerInvariant();
         if (provider == "cursor")
             return await Cursor(req, ct);
@@ -60,7 +74,8 @@ public static class ModelClient
 
     static async Task<ModelReply> Claude(HttpClient http, ModelRequest req, CancellationToken ct)
     {
-        string model = req.Model.Length == 0 ? "claude-sonnet-4-5" : req.Model;
+        bool truncated = false;
+        string model = req.Model.Length == 0 ? DefaultClaude : req.Model;
         var messages = new List<object>();
         foreach (ModelTurn turn in req.Turns ?? new List<ModelTurn>())
         {
@@ -77,18 +92,22 @@ public static class ModelClient
             else
                 messages.Add(new { role, content = turn.Text ?? "" });
         }
-        var body = new { model, max_tokens = 4096, system = req.System ?? "", messages };
+        int max = req.MaxTokens > 0 ? Math.Min(req.MaxTokens, ModelRequest.MaxOutput) : ModelRequest.MaxOutput;
+        var body = new { model, max_tokens = max, system = req.System ?? "", messages };
         using var msg = new HttpRequestMessage(HttpMethod.Post, "https://api.anthropic.com/v1/messages");
         msg.Headers.TryAddWithoutValidation("x-api-key", req.ApiKey);
         msg.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
         msg.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
         HttpResponseMessage res;
         try { res = await http.SendAsync(msg, ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) { return new ModelReply { Error = ex.Message }; }
         string json = await res.Content.ReadAsStringAsync(ct);
         if (!res.IsSuccessStatusCode)
             return new ModelReply { Error = Tail(json) };
         using var doc = JsonDocument.Parse(json);
+        if (doc.RootElement.TryGetProperty("stop_reason", out JsonElement stop) && stop.GetString() == "max_tokens")
+            truncated = true;
         var sb = new StringBuilder();
         if (doc.RootElement.TryGetProperty("content", out JsonElement content) && content.ValueKind == JsonValueKind.Array)
         {
@@ -100,7 +119,7 @@ public static class ModelClient
         }
         long input = Long(doc.RootElement, "usage", "input_tokens");
         long output = Long(doc.RootElement, "usage", "output_tokens");
-        return new ModelReply { Text = sb.ToString(), Input = input, Output = output, Model = model };
+        return new ModelReply { Text = sb.ToString(), Input = input, Output = output, Model = model, Truncated = truncated };
     }
 
     static async Task<ModelReply> OpenAi(HttpClient http, ModelRequest req, string baseUrl, string model, CancellationToken ct)
@@ -125,27 +144,31 @@ public static class ModelClient
             else
                 messages.Add(new { role, content = turn.Text ?? "" });
         }
-        var body = new { model, messages };
+        object body = req.MaxTokens > 0 ? new { model, messages, max_tokens = req.MaxTokens } : new { model, messages };
         using var msg = new HttpRequestMessage(HttpMethod.Post, url);
         msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", req.ApiKey);
         msg.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
         HttpResponseMessage res;
         try { res = await http.SendAsync(msg, ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) { return new ModelReply { Error = ex.Message }; }
         string json = await res.Content.ReadAsStringAsync(ct);
         if (!res.IsSuccessStatusCode)
             return new ModelReply { Error = Tail(json) };
         using var doc = JsonDocument.Parse(json);
         string text = "";
+        bool truncated = false;
         if (doc.RootElement.TryGetProperty("choices", out JsonElement choices) && choices.GetArrayLength() > 0)
         {
+            if (choices[0].TryGetProperty("finish_reason", out JsonElement fin) && fin.ValueKind == JsonValueKind.String && fin.GetString() == "length")
+                truncated = true;
             JsonElement message = choices[0].GetProperty("message");
             if (message.TryGetProperty("content", out JsonElement content) && content.ValueKind == JsonValueKind.String)
                 text = content.GetString() ?? "";
         }
         long input = Long(doc.RootElement, "usage", "prompt_tokens");
         long output = Long(doc.RootElement, "usage", "completion_tokens");
-        return new ModelReply { Text = text, Input = input, Output = output, Model = model };
+        return new ModelReply { Text = text, Input = input, Output = output, Model = model, Truncated = truncated };
     }
 
     static async Task<ModelReply> Cursor(ModelRequest req, CancellationToken ct)
@@ -163,6 +186,11 @@ public static class ModelClient
         psi.ArgumentList.Add("-p");
         psi.ArgumentList.Add("--output-format");
         psi.ArgumentList.Add("text");
+        if (!string.IsNullOrWhiteSpace(req.Model))
+        {
+            psi.ArgumentList.Add("--model");
+            psi.ArgumentList.Add(req.Model);
+        }
         System.Diagnostics.Process p;
         try { p = System.Diagnostics.Process.Start(psi); }
         catch (Exception)

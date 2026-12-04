@@ -143,7 +143,8 @@ public sealed class ReleaseRequest
     public List<string> FixDirs { get; set; } = new();
     public List<string> Build { get; set; } = new();
     public List<string> Deploy { get; set; } = new();
-    public List<string> Exclude { get; set; } = new();
+    /// <summary>发布提交只提交这些路径（目录或文件）。其余改动留在工作区，不会被顺手提交。</summary>
+    public List<string> Commit { get; set; } = new();
     public List<ReleaseOptionPick> Options { get; set; } = new();
 }
 
@@ -153,6 +154,34 @@ public static class ReleaseRun
     {
         req ??= new ReleaseRequest();
         var fixedFiles = new List<string>();
+        var record = new ReleaseRecord
+        {
+            Id = DateTimeOffset.Now.ToString("yyyyMMddHHmmss"),
+            Kind = "编译发布",
+            By = string.IsNullOrWhiteSpace(req.Actor) ? "未命名" : req.Actor.Trim(),
+            Started = DateTimeOffset.Now.ToString("yyyy-MM-ddTHH:mm:ssK"),
+            Options = (req.Options ?? new()).Select(o => string.IsNullOrWhiteSpace(o.Title) ? o.Id : o.Title).ToList(),
+            Version = OneCommit.ReadVersion(repo, req.VersionFile),
+        };
+        try
+        {
+            await RunInner(repo, board, req, fix, fixedFiles, record, ct);
+        }
+        finally
+        {
+            record.Ended = DateTimeOffset.Now.ToString("yyyy-MM-ddTHH:mm:ssK");
+            record.State = StateOf(board);
+            record.Fixed = fixedFiles.ToList();
+            string[] lines = board.Lines();
+            record.Tail = lines.Skip(Math.Max(0, lines.Length - 30)).ToList();
+            record.Save(repo);
+        }
+    }
+
+    static string StateOf(JobBoard board) => board.State;
+
+    static async Task RunInner(string repo, JobBoard board, ReleaseRequest req, Func<string, string, CancellationToken, Task<string>> fix, List<string> fixedFiles, ReleaseRecord record, CancellationToken ct)
+    {
         try
         {
             board.PhaseTo("编译");
@@ -191,15 +220,14 @@ public static class ReleaseRun
             board.PhaseTo("同步文档");
             board.Line("网页上的文档已经在仓库里");
             string version = OneCommit.ReadVersion(repo, req.VersionFile);
+            record.Version = version;
             board.PhaseTo("提交并推送");
             string who = string.IsNullOrWhiteSpace(req.Actor) ? "未命名" : req.Actor.Trim();
             string when = DateTimeOffset.Now.ToString("yyyy-MM-ddTHH:mm:ssK");
             string fixedLine = fixedFiles.Count == 0 ? "" : "\nAI 修过的文件：" + string.Join("、", fixedFiles);
             string message = "发布：版本 " + version + "\n\n操作人：" + who + "\n时间：" + when + fixedLine + "\n";
-            var exclude = new List<string> { "dist", ".dodd", ".dodd-backup" };
-            if (req.Exclude != null)
-                exclude.AddRange(req.Exclude);
-            string commit = OneCommit.CommitAll(repo, who, req.ActorId, message, exclude);
+            var paths = CommitPaths(req, fixedFiles);
+            string commit = OneCommit.CommitPaths(repo, who, req.ActorId, message, paths);
             if (commit != null)
             {
                 board.Line("提交失败：" + commit);
@@ -207,6 +235,7 @@ public static class ReleaseRun
                 return;
             }
             board.Line("已提交 发布：版本 " + version);
+            record.Commit = OneCommit.Head(repo);
             bool pushed = false;
             var push = await OneCommit.Push(repo, ct);
             if (push.ok)
@@ -261,7 +290,7 @@ public static class ReleaseRun
             {
                 string again = "发布：版本 " + version + " 的修复\n\n操作人：" + who + "\n时间：" + DateTimeOffset.Now.ToString("yyyy-MM-ddTHH:mm:ssK")
                     + "\nAI 修过的文件：" + string.Join("、", fixedFiles) + "\n";
-                string extra = OneCommit.CommitAll(repo, who, req.ActorId, again, exclude);
+                string extra = OneCommit.CommitPaths(repo, who, req.ActorId, again, CommitPaths(req, fixedFiles));
                 board.Line(extra == null ? "部署阶段的修复已另行提交" : "修复提交没做成：" + extra);
             }
             board.Finish("完成");
@@ -304,6 +333,28 @@ public static class ReleaseRun
         {
             board.Finish("已停止");
         }
+    }
+
+    /// <summary>发布提交的范围：配置里写的、版本文件、AI 修过的文件。工作区里别的改动不碰。</summary>
+    static List<string> CommitPaths(ReleaseRequest req, List<string> fixedFiles)
+    {
+        var list = new List<string>();
+        void Add(string p)
+        {
+            if (RepoFiles.CleanRel(p, out string clean) && !RepoFiles.Secret(clean) && !list.Contains(clean))
+                list.Add(clean);
+        }
+        foreach (string p in req.Commit ?? new())
+            Add(p);
+        Add(string.IsNullOrWhiteSpace(req.VersionFile) ? "VERSION" : req.VersionFile);
+        foreach (ReleaseOptionPick opt in req.Options ?? new())
+            Add(opt.VersionFile);
+        foreach (string note in fixedFiles)
+        {
+            foreach (string p in note.Split('、'))
+                Add(p);
+        }
+        return list;
     }
 
     enum StepResult { Ok, Failed, Stopped }

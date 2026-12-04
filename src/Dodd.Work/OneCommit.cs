@@ -41,31 +41,51 @@ public static class OneCommit
         return commit.text.Length == 0 ? "提交失败" : commit.text;
     }
 
-    public static string CommitAll(string repo, string by, string byId, string message, IEnumerable<string> exclude)
+    /// <summary>只提交给定的路径。密钥类文件即使在路径里也不提交。</summary>
+    public static string CommitPaths(string repo, string by, string byId, string message, IReadOnlyList<string> paths)
     {
-        var add = Git(repo, Env(by, byId), "add", "-A");
+        var take = new List<string>();
+        foreach (string raw in paths ?? Array.Empty<string>())
+        {
+            if (!RepoFiles.CleanRel(raw, out string rel))
+                continue;
+            string full = Path.Combine(repo, rel.Replace('/', Path.DirectorySeparatorChar));
+            var tracked = Git(repo, "ls-files", "--", rel);
+            if (File.Exists(full) || Directory.Exists(full) || tracked.text.Trim().Length > 0)
+                take.Add(rel);
+        }
+        if (take.Count == 0)
+            return null;
+        var args = new List<string> { "add", "-A", "--" };
+        args.AddRange(take);
+        var add = Git(repo, Env(by, byId), args.ToArray());
         if (add.code != 0)
             return add.text.Length == 0 ? "git add 失败" : add.text;
-        foreach (string path in exclude ?? Array.Empty<string>())
+        var staged = Git(repo, "diff", "--cached", "--name-only");
+        if (staged.code != 0)
+            return staged.text.Length == 0 ? "git diff 失败" : staged.text;
+        foreach (string line in staged.text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            string rel = Kinds.Clean(path);
-            if (rel.Length == 0)
-                continue;
-            Git(repo, "reset", "-q", "--", rel);
+            if (RepoFiles.Secret(line) || line.StartsWith(".dodd/", StringComparison.Ordinal) || line.StartsWith(".dodd-backup/", StringComparison.Ordinal))
+                Git(repo, "reset", "-q", "--", line);
         }
-        Git(repo, "reset", "-q", "--", ".dodd-backup");
-        Git(repo, "reset", "-q", "--", "dist");
-        var st = Git(repo, "diff", "--cached", "--name-only");
-        if (st.code != 0)
-            return st.text.Length == 0 ? "git diff 失败" : st.text;
-        if (st.text.Trim().Length == 0)
+        staged = Git(repo, "diff", "--cached", "--name-only");
+        if (staged.text.Trim().Length == 0)
             return null;
-        var commit = Git(repo, Env(by, byId), "commit", "-m", message);
+        var commitArgs = new List<string> { "commit", "-m", message, "--" };
+        commitArgs.AddRange(take);
+        var commit = Git(repo, Env(by, byId), commitArgs.ToArray());
         if (commit.code == 0)
             return null;
         if (commit.text.Contains("nothing to commit", StringComparison.OrdinalIgnoreCase))
             return null;
         return commit.text.Length == 0 ? "提交失败" : commit.text;
+    }
+
+    public static string Head(string repo)
+    {
+        var r = Git(repo, "rev-parse", "--short", "HEAD");
+        return r.code == 0 ? r.text.Trim() : "";
     }
 
     public static async Task<(bool ok, string error)> Push(string repo, CancellationToken ct)

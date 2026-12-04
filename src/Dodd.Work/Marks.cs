@@ -28,20 +28,6 @@ public static class Marks
         return (markdown ?? "").IndexOf("待补充", StringComparison.Ordinal) < 0;
     }
 
-    public static string SystemPrompt(IReadOnlyList<string> write, string docPath, string doc, bool codeAllowed)
-    {
-        string dirs = write == null || write.Count == 0 ? "（没有可写目录）" : string.Join("、", write);
-        string gate = codeAllowed
-            ? "可以按文档改允许的目录。"
-            : "这篇文档还有「待补充」。不要生成或修改业务代码，只可以改文档，或请人先写清楚做什么、不做什么、怎样算完成。";
-        return "你在开发机上按文档改这一个仓库。只改这些目录：" + dirs + "。不要改目录以外的文件，不要扩大需求。"
-            + gate
-            + "需要人选择时，在回复最后单独放一个围栏，语言标记用 dodd-ask，里面是 JSON：{\"questions\":[{\"question\":\"问题\",\"header\":\"短标题\",\"multi\":false,\"options\":[{\"label\":\"选项\",\"description\":\"说明\"}]}]}。也可以用 dodd-choice：{\"question\":\"问题\",\"options\":[\"选项\"]}。"
-            + "校验时在回复最后放 dodd-issues：{\"issues\":[{\"kind\":\"conflict\",\"title\":\"标题\",\"quote\":\"文档原句\",\"detail\":\"说明\"}]}。kind 用 conflict、inconsistent 或 omission。"
-            + "要改文件时，在回复最后单独放一个围栏，语言标记用 dodd-edit，里面是 JSON：{\"files\":[{\"path\":\"相对仓库的路径\",\"content\":\"完整新内容\"}]}。正文里不要再贴全文。"
-            + "当前文档 " + (docPath ?? "") + "：\n" + Trim(doc, 12000);
-    }
-
     public static ParsedReply Parse(string reply)
     {
         string text = reply ?? "";
@@ -87,25 +73,6 @@ public static class Marks
         return new ParsedReply { Text = text.Trim(), Choice = choice, Files = files };
     }
 
-    public static List<string> Apply(string repo, IReadOnlyList<FileEdit> edits, IReadOnlyList<string> write, bool codeAllowed)
-    {
-        var done = new List<string>();
-        foreach (FileEdit edit in edits ?? Array.Empty<FileEdit>())
-        {
-            string rel = Kinds.Clean(edit.Path);
-            if (!Writable(rel, write))
-                continue;
-            bool doc = rel.EndsWith(".md", StringComparison.OrdinalIgnoreCase);
-            if (!codeAllowed && !doc)
-                continue;
-            string full = Path.Combine(repo, rel.Replace('/', Path.DirectorySeparatorChar));
-            Directory.CreateDirectory(Path.GetDirectoryName(full));
-            File.WriteAllText(full, edit.Content ?? "");
-            done.Add(rel);
-        }
-        return done;
-    }
-
     public static bool Writable(string rel, IReadOnlyList<string> write)
     {
         rel = Kinds.Clean(rel);
@@ -142,12 +109,6 @@ public static class Marks
             return null;
         text = (text.Substring(0, at) + text.Substring(end + 3)).Trim();
         return value;
-    }
-
-    static string Trim(string text, int max)
-    {
-        text ??= "";
-        return text.Length <= max ? text : text.Substring(0, max);
     }
 
     static JsonSerializerOptions JsonOpts() => new() { PropertyNameCaseInsensitive = true };

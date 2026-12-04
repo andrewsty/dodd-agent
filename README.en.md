@@ -12,15 +12,15 @@ Collaboration service: [dodd.botai.top](http://dodd.botai.top/). After a company
 
 One running agent serves one project. `DODD_AGENT_REPO` points at that project's repository, `DODD_AGENT_TOKEN` is the project passphrase, and `DODD_SERVER_URL` is the collaboration service. A company with several projects starts several processes.
 
-The agent listens only on the local machine, by default `http://127.0.0.1:5091`. The collaboration service calls the address left at check-in. Every request carries the header `X-Dodd-Token`. On that machine the agent:
+The agent connects out to the collaboration service: it checks in, long-polls for work and returns results. The service never connects to the developer machine, so the machine can sit on an internal network or behind NAT with no open port. The agent's own interface listens only on a random `127.0.0.1` port and requires a key generated at each start. On that machine the agent:
 
-- Checks in every 10 seconds with the repository, listen address, whether the model is ready, and whether each published directory exists. Thirty seconds without a check-in counts as offline.
-- Syncs editable documents and attachments both ways with the repository. A change on only one side is copied across. If both sides changed, the newer modification time wins, and the overwritten copy is saved under `.dodd-backup/` first.
+- Checks in every 15 seconds with the repository, whether the model is ready, whether each published directory exists, and which release options `dodd.release.json` offers (never the commands). Forty-five seconds without a check-in or poll counts as offline.
+- Syncs editable documents and attachments three ways by content hash. A change on only one side is copied across. If both sides changed, the web copy wins and the developer machine's copy is kept as "name (开发机冲突 MMdd-HHmm).md", so nothing is lost. Overwritten content is saved under `.dodd-backup/` first.
 - After a document is saved, commits that document only. The author is the person who saved it. Unchanged content is not committed, and other edits in the repository are left out of the commit.
-- Scans an existing repository read-only, proposes a list of requirements, and writes documents only after a person confirms the list. Documents someone has already written are left in place.
+- Reads the whole existing repository and has the model group it into business requirements: one document per business requirement, not one per code file. Documents are written only after a person confirms the list, and ones already written are left in place. With no model configured it says so instead of guessing.
 - For an empty repository, drafts a requirement list from a project brief, then writes one document per confirmed item.
-- Calls a model from the document and the directories the project allows, and writes the edits into the repository. The model can be Claude, Codex, Cursor, GitHub Models, or an OpenAI-compatible endpoint.
-- Runs a build-and-release or a work summary. One project runs one task at a time. The log can be read while it runs, and the task can be stopped.
+- Calls a model from the document and the directories the project allows. The model reads files first and then makes exact "old text → new text" replacements; every turn can be reviewed and undone on the web. The model can be Claude, Codex, Cursor, GitHub Models, or an OpenAI-compatible endpoint.
+- Runs a build-and-release or a work summary. The commands live only in `dodd.release.json` at the repository root; the web page cannot add any. One project runs one task at a time. The log can be read while it runs, the task can be stopped, and every release leaves a record.
 
 Paths and release stages are in [docs/agent-protocol.md](docs/agent-protocol.md).
 
@@ -164,7 +164,6 @@ Names you will usually set:
 | `DODD_SERVER_URL` | Collaboration service address |
 | `DODD_AGENT_TOKEN` | Passphrase for this project |
 | `DODD_AGENT_REPO` | Repository root on the developer machine. It can start empty. The collaboration service writes it after check-in |
-| `DODD_AGENT_URL` | Local listen address. Default `http://127.0.0.1:5091` |
 | `DODD_AI_PROVIDER` | `claude`, `codex`, `cursor`, `github`, or `openai` |
 | `DODD_AI_COMPUTE` | `own` for the company's key, `platform` for platform compute |
 | `DODD_AI_BASE_URL` | Base URL of an OpenAI-compatible endpoint |
