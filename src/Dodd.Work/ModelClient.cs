@@ -1,0 +1,219 @@
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+
+namespace Dodd.Work;
+
+public sealed class ModelTurn
+{
+    public string Role { get; set; } = "user";
+    public string Text { get; set; } = "";
+    public string ImageMedia { get; set; }
+    public string ImageBase64 { get; set; }
+    public List<ModelImage> Images { get; set; }
+}
+
+public sealed class ModelImage
+{
+    public string Media { get; set; }
+    public string Data { get; set; }
+}
+
+public sealed class ModelRequest
+{
+    public string Provider { get; set; } = "";
+    public string BaseUrl { get; set; } = "";
+    public string ApiKey { get; set; } = "";
+    public string Model { get; set; } = "";
+    public string System { get; set; } = "";
+    public List<ModelTurn> Turns { get; set; } = new();
+}
+
+public sealed class ModelReply
+{
+    public string Text { get; set; } = "";
+    public long Input { get; set; }
+    public long Output { get; set; }
+    public string Error { get; set; }
+    public string Model { get; set; } = "";
+}
+
+public static class ModelClient
+{
+    public static async Task<ModelReply> Complete(HttpClient http, ModelRequest req, CancellationToken ct)
+    {
+        req ??= new ModelRequest();
+        string provider = (req.Provider ?? "").Trim().ToLowerInvariant();
+        if (provider == "cursor")
+            return await Cursor(req, ct);
+        if (string.IsNullOrWhiteSpace(req.ApiKey))
+            return new ModelReply { Error = "这台机器上还没有模型密钥" };
+        return provider switch
+        {
+            "claude" => await Claude(http, req, ct),
+            "codex" => await OpenAi(http, req, string.IsNullOrWhiteSpace(req.BaseUrl) ? "https://api.openai.com/v1" : req.BaseUrl, req.Model.Length == 0 ? "gpt-4o" : req.Model, ct),
+            "github" => await OpenAi(http, req, "https://models.inference.ai.azure.com", req.Model.Length == 0 ? "gpt-4o" : req.Model, ct),
+            "openai" => await OpenAi(http, req, req.BaseUrl, req.Model.Length == 0 ? "gpt-4o" : req.Model, ct),
+            _ => new ModelReply { Error = "还没选定模型" },
+        };
+    }
+
+    static async Task<ModelReply> Claude(HttpClient http, ModelRequest req, CancellationToken ct)
+    {
+        string model = req.Model.Length == 0 ? "claude-sonnet-4-5" : req.Model;
+        var messages = new List<object>();
+        foreach (ModelTurn turn in req.Turns ?? new List<ModelTurn>())
+        {
+            string role = turn.Role == "assistant" ? "assistant" : "user";
+            var pics = Pictures(turn);
+            if (pics.Count > 0)
+            {
+                var parts = new List<object>();
+                foreach (ModelImage pic in pics)
+                    parts.Add(new { type = "image", source = new { type = "base64", media_type = pic.Media ?? "image/png", data = pic.Data } });
+                parts.Add(new { type = "text", text = turn.Text ?? "" });
+                messages.Add(new { role, content = parts });
+            }
+            else
+                messages.Add(new { role, content = turn.Text ?? "" });
+        }
+        var body = new { model, max_tokens = 4096, system = req.System ?? "", messages };
+        using var msg = new HttpRequestMessage(HttpMethod.Post, "https://api.anthropic.com/v1/messages");
+        msg.Headers.TryAddWithoutValidation("x-api-key", req.ApiKey);
+        msg.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
+        msg.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+        HttpResponseMessage res;
+        try { res = await http.SendAsync(msg, ct); }
+        catch (Exception ex) { return new ModelReply { Error = ex.Message }; }
+        string json = await res.Content.ReadAsStringAsync(ct);
+        if (!res.IsSuccessStatusCode)
+            return new ModelReply { Error = Tail(json) };
+        using var doc = JsonDocument.Parse(json);
+        var sb = new StringBuilder();
+        if (doc.RootElement.TryGetProperty("content", out JsonElement content) && content.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement block in content.EnumerateArray())
+            {
+                if (block.TryGetProperty("text", out JsonElement text))
+                    sb.Append(text.GetString());
+            }
+        }
+        long input = Long(doc.RootElement, "usage", "input_tokens");
+        long output = Long(doc.RootElement, "usage", "output_tokens");
+        return new ModelReply { Text = sb.ToString(), Input = input, Output = output, Model = model };
+    }
+
+    static async Task<ModelReply> OpenAi(HttpClient http, ModelRequest req, string baseUrl, string model, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(baseUrl))
+            return new ModelReply { Error = "还没有接口地址" };
+        string url = baseUrl.TrimEnd('/');
+        if (!url.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+            url += "/chat/completions";
+        var messages = new List<object> { new { role = "system", content = req.System ?? "" } };
+        foreach (ModelTurn turn in req.Turns ?? new List<ModelTurn>())
+        {
+            string role = turn.Role == "assistant" ? "assistant" : "user";
+            var pics = Pictures(turn);
+            if (pics.Count > 0)
+            {
+                var parts = new List<object> { new { type = "text", text = turn.Text ?? "" } };
+                foreach (ModelImage pic in pics)
+                    parts.Add(new { type = "image_url", image_url = new { url = "data:" + (pic.Media ?? "image/png") + ";base64," + pic.Data } });
+                messages.Add(new { role, content = parts });
+            }
+            else
+                messages.Add(new { role, content = turn.Text ?? "" });
+        }
+        var body = new { model, messages };
+        using var msg = new HttpRequestMessage(HttpMethod.Post, url);
+        msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", req.ApiKey);
+        msg.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+        HttpResponseMessage res;
+        try { res = await http.SendAsync(msg, ct); }
+        catch (Exception ex) { return new ModelReply { Error = ex.Message }; }
+        string json = await res.Content.ReadAsStringAsync(ct);
+        if (!res.IsSuccessStatusCode)
+            return new ModelReply { Error = Tail(json) };
+        using var doc = JsonDocument.Parse(json);
+        string text = "";
+        if (doc.RootElement.TryGetProperty("choices", out JsonElement choices) && choices.GetArrayLength() > 0)
+        {
+            JsonElement message = choices[0].GetProperty("message");
+            if (message.TryGetProperty("content", out JsonElement content) && content.ValueKind == JsonValueKind.String)
+                text = content.GetString() ?? "";
+        }
+        long input = Long(doc.RootElement, "usage", "prompt_tokens");
+        long output = Long(doc.RootElement, "usage", "completion_tokens");
+        return new ModelReply { Text = text, Input = input, Output = output, Model = model };
+    }
+
+    static async Task<ModelReply> Cursor(ModelRequest req, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(req.ApiKey))
+            return new ModelReply { Error = "这台机器上还没有 CURSOR_API_KEY" };
+        var psi = new System.Diagnostics.ProcessStartInfo("agent")
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        psi.Environment["CURSOR_API_KEY"] = req.ApiKey;
+        psi.ArgumentList.Add("-p");
+        psi.ArgumentList.Add("--output-format");
+        psi.ArgumentList.Add("text");
+        System.Diagnostics.Process p;
+        try { p = System.Diagnostics.Process.Start(psi); }
+        catch (Exception)
+        {
+            return new ModelReply { Error = "这台机器上没有 Cursor 的 agent 命令" };
+        }
+        using (p)
+        {
+            var sb = new StringBuilder();
+            sb.Append(req.System).Append("\n\n");
+            foreach (ModelTurn turn in req.Turns ?? new List<ModelTurn>())
+                sb.Append(turn.Role).Append("：").Append(turn.Text).Append("\n");
+            await p.StandardInput.WriteAsync(sb.ToString().AsMemory(), ct);
+            p.StandardInput.Close();
+            string text = await p.StandardOutput.ReadToEndAsync(ct);
+            string err = await p.StandardError.ReadToEndAsync(ct);
+            await p.WaitForExitAsync(ct);
+            if (p.ExitCode != 0)
+                return new ModelReply { Error = string.IsNullOrWhiteSpace(err) ? "Cursor 没有完成" : err.Trim() };
+            return new ModelReply { Text = text, Model = "cursor" };
+        }
+    }
+
+    static List<ModelImage> Pictures(ModelTurn turn)
+    {
+        var list = new List<ModelImage>();
+        if (turn.Images != null)
+        {
+            foreach (ModelImage pic in turn.Images)
+            {
+                if (pic != null && !string.IsNullOrEmpty(pic.Data))
+                    list.Add(pic);
+            }
+        }
+        if (list.Count == 0 && !string.IsNullOrEmpty(turn.ImageBase64))
+            list.Add(new ModelImage { Media = turn.ImageMedia, Data = turn.ImageBase64 });
+        return list;
+    }
+
+    static long Long(JsonElement root, string obj, string name)
+    {
+        if (!root.TryGetProperty(obj, out JsonElement usage) || !usage.TryGetProperty(name, out JsonElement n))
+            return 0;
+        return n.TryGetInt64(out long v) ? v : 0;
+    }
+
+    static string Tail(string json)
+    {
+        json = (json ?? "").Trim();
+        if (json.Length > 400)
+            json = json.Substring(0, 400);
+        return json.Length == 0 ? "模型没有回应" : json;
+    }
+}

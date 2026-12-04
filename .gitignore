@@ -1,0 +1,9 @@
+bin/
+obj/
+.vs/
+*.user
+dist/
+.env
+.env.*
+dodd-agent.env
+*.log
