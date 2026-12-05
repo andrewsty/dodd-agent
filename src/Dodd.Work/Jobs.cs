@@ -8,6 +8,12 @@ public sealed class JobBoard
     public string State { get; private set; } = "空闲";
     public string Phase { get; private set; } = "";
     public string By { get; private set; } = "";
+    /// <summary>当前做到第几步。0 表示还没开始报进度。</summary>
+    public int Step { get; private set; }
+    public int Steps { get; private set; }
+    /// <summary>按已经做完的步骤估的剩余秒数。-1 表示还估不出来。</summary>
+    public int EtaSeconds { get; private set; } = -1;
+    public long SinceUnix { get; private set; }
 
     public bool Busy
     {
@@ -24,6 +30,10 @@ public sealed class JobBoard
             By = by ?? "";
             State = "进行中";
             Phase = "";
+            Step = 0;
+            Steps = 0;
+            EtaSeconds = -1;
+            SinceUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             _lines.Clear();
             return true;
         }
@@ -35,6 +45,18 @@ public sealed class JobBoard
         {
             Phase = phase ?? "";
             Add(phase);
+        }
+    }
+
+    /// <summary>理解项目、起草需求用。记下做到第几步、这一步在干什么、还要多久。明细仍用 Line 往日志里写。</summary>
+    public void Pace(int step, int steps, string phase, int? etaSeconds)
+    {
+        lock (_gate)
+        {
+            Step = step < 0 ? 0 : step;
+            Steps = steps < 0 ? 0 : steps;
+            Phase = phase ?? "";
+            EtaSeconds = etaSeconds ?? -1;
         }
     }
 
@@ -74,7 +96,18 @@ public sealed class JobBoard
     public object Snapshot()
     {
         lock (_gate)
-            return new { busy = State is "进行中" or "AI 修复中", kind = Kind, by = By, state = State, phase = Phase };
+            return new
+            {
+                busy = State is "进行中" or "AI 修复中",
+                kind = Kind,
+                by = By,
+                state = State,
+                phase = Phase,
+                step = Step,
+                steps = Steps,
+                since = SinceUnix,
+                eta = EtaSeconds,
+            };
     }
 
     public void Save(string repo)

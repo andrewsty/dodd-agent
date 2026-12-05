@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 
@@ -16,7 +17,7 @@ public static class RequirementScan
     const int TotalChars = 1_500_000;
     const int MergeChars = 120000;
 
-    public static async Task<ScanOutcome> Understand(string repo, string docsRoot, AskModel ask, Action<string> log, CancellationToken ct)
+    public static async Task<ScanOutcome> Understand(string repo, string docsRoot, AskModel ask, Action<string> log, CancellationToken ct, Action<ScanPace> pace = null)
     {
         docsRoot = Kinds.Clean(docsRoot);
         var outcome = new ScanOutcome();
@@ -26,19 +27,28 @@ public static class RequirementScan
             outcome.Error = "仓库里没有可读的代码。空仓库请走「起草需求」。";
             return outcome;
         }
-        List<string> batches = Batches(repo, files, out int skipped);
+        List<Batch> batches = Batches(repo, files, out int skipped);
+        int steps = batches.Count + 1;
+        var took = new List<double>();
         log("共 " + files.Count.ToString() + " 个文件，分 " + batches.Count.ToString() + " 批读" + (skipped > 0 ? "，太多了，后面 " + skipped.ToString() + " 个没读" : ""));
         string existing = ExistingDocs(repo, docsRoot);
         var found = new List<Candidate>();
         for (int i = 0; i < batches.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
-            log("读第 " + (i + 1).ToString() + "/" + batches.Count.ToString() + " 批");
-            ModelReply reply = await ask(new ModelRequest
+            string names = NameList(batches[i].Files);
+            string head = "读第 " + (i + 1).ToString() + "/" + batches.Count.ToString() + " 批，这一批 " + batches[i].Files.Count.ToString() + " 个文件"
+                + (names.Length > 0 ? "：" + names : "") + "。正在请模型读";
+            int? eta = Eta(took, steps - i);
+            log(head);
+            Mark(pace, i + 1, steps, head, eta);
+            var sw = Stopwatch.StartNew();
+            ModelReply reply = await WaitAsk(ask, new ModelRequest
             {
                 System = BatchPrompt(),
-                Turns = new List<ModelTurn> { new() { Role = "user", Text = "仓库的完整文件列表：\n" + RepoFiles.Tree(files, 1500) + "\n\n这一批文件的内容：\n" + batches[i] } },
-            }, "理解项目", ct);
+                Turns = new List<ModelTurn> { new() { Role = "user", Text = "仓库的完整文件列表：\n" + RepoFiles.Tree(files, 1500) + "\n\n这一批文件的内容：\n" + batches[i].Text } },
+            }, "理解项目", log, "仍在等模型读第 " + (i + 1).ToString() + "/" + batches.Count.ToString() + " 批", ct);
+            took.Add(sw.Elapsed.TotalSeconds);
             outcome.Input += reply.Input;
             outcome.Output += reply.Output;
             if (!string.IsNullOrEmpty(reply.Error))
@@ -47,9 +57,15 @@ public static class RequirementScan
                 return outcome;
             }
             List<Candidate> part = ParseItems(reply.Text);
-            if (part == null)
-                log("第 " + (i + 1).ToString() + " 批的回复读不懂，跳过");
-            else
+            string done = "第 " + (i + 1).ToString() + " 批读完，用了 " + Dur(sw.Elapsed)
+                + (part == null ? "，回复读不懂，跳过" : "，得到 " + part.Count.ToString() + " 条")
+                + Tokens(reply);
+            int? left = Eta(took, steps - (i + 1));
+            if (left is int sec && sec > 0)
+                done += "。大约还要 " + Dur(TimeSpan.FromSeconds(sec));
+            log(done);
+            Mark(pace, i + 1, steps, done, left);
+            if (part != null)
                 found.AddRange(part);
         }
         if (found.Count == 0)
@@ -58,15 +74,16 @@ public static class RequirementScan
             return outcome;
         }
         log("合并去重，共 " + found.Count.ToString() + " 条候选");
-        List<Candidate> merged = await Merge(found, existing, ask, outcome, log, ct);
+        List<Candidate> merged = await Merge(found, existing, ask, outcome, log, pace, batches.Count, took, ct);
         if (merged == null)
             return outcome;
         outcome.Items = ToFindings(repo, docsRoot, merged, false);
         log("得到 " + outcome.Items.Count.ToString() + " 条需求");
+        Mark(pace, steps, steps, "得到 " + outcome.Items.Count.ToString() + " 条需求", 0);
         return outcome;
     }
 
-    public static async Task<ScanOutcome> Draft(string repo, string docsRoot, AskModel ask, Action<string> log, CancellationToken ct)
+    public static async Task<ScanOutcome> Draft(string repo, string docsRoot, AskModel ask, Action<string> log, CancellationToken ct, Action<ScanPace> pace = null)
     {
         docsRoot = Kinds.Clean(docsRoot);
         var outcome = new ScanOutcome();
@@ -77,12 +94,16 @@ public static class RequirementScan
             return outcome;
         }
         string text = File.ReadAllText(Path.Combine(repo, brief.Replace('/', Path.DirectorySeparatorChar)));
-        log("读项目说明 " + brief);
-        ModelReply reply = await ask(new ModelRequest
+        string head = "读项目说明 " + brief + "，正在请模型列需求";
+        log(head);
+        Mark(pace, 1, 1, head, null);
+        var sw = Stopwatch.StartNew();
+        ModelReply reply = await WaitAsk(ask, new ModelRequest
         {
             System = DraftPrompt(),
             Turns = new List<ModelTurn> { new() { Role = "user", Text = "项目说明：\n" + text + "\n\n已经有的文档：\n" + ExistingDocs(repo, docsRoot) } },
-        }, "起草需求", ct);
+        }, "起草需求", log, "仍在等模型读项目说明", ct);
+        log("项目说明读完，用了 " + Dur(sw.Elapsed) + Tokens(reply));
         outcome.Input += reply.Input;
         outcome.Output += reply.Output;
         if (!string.IsNullOrEmpty(reply.Error))
@@ -137,7 +158,7 @@ public static class RequirementScan
         ```
         """;
 
-    static async Task<List<Candidate>> Merge(List<Candidate> found, string existing, AskModel ask, ScanOutcome outcome, Action<string> log, CancellationToken ct)
+    static async Task<List<Candidate>> Merge(List<Candidate> found, string existing, AskModel ask, ScanOutcome outcome, Action<string> log, Action<ScanPace> pace, int readSteps, List<double> took, CancellationToken ct)
     {
         List<Candidate> current = found;
         for (int pass = 0; pass < 4; pass++)
@@ -163,13 +184,20 @@ public static class RequirementScan
             for (int i = 0; i < groups.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                if (groups.Count > 1)
-                    log("合并第 " + (pass + 1).ToString() + " 轮 " + (i + 1).ToString() + "/" + groups.Count.ToString());
-                ModelReply reply = await ask(new ModelRequest
+                int steps = readSteps + groups.Count;
+                string head = groups.Count > 1
+                    ? "合并第 " + (pass + 1).ToString() + " 轮 " + (i + 1).ToString() + "/" + groups.Count.ToString() + "，正在请模型把这一组收成需求"
+                    : "正在请模型合并去重，共 " + current.Count.ToString() + " 条候选";
+                int? eta = Eta(took, groups.Count - i);
+                log(head);
+                Mark(pace, readSteps + i + 1, steps, head, eta);
+                var sw = Stopwatch.StartNew();
+                ModelReply reply = await WaitAsk(ask, new ModelRequest
                 {
                     System = MergePrompt(),
                     Turns = new List<ModelTurn> { new() { Role = "user", Text = "已经有的文档：\n" + existing + "\n\n候选：\n" + JsonSerializer.Serialize(new { items = groups[i] }, Pretty) } },
-                }, "理解项目", ct);
+                }, "理解项目", log, groups.Count > 1 ? "仍在等模型合并第 " + (i + 1).ToString() + "/" + groups.Count.ToString() + " 组" : "仍在等模型合并去重", ct);
+                took.Add(sw.Elapsed.TotalSeconds);
                 outcome.Input += reply.Input;
                 outcome.Output += reply.Output;
                 if (!string.IsNullOrEmpty(reply.Error))
@@ -187,10 +215,11 @@ public static class RequirementScan
         return current;
     }
 
-    static List<string> Batches(string repo, List<RepoFile> files, out int skipped)
+    static List<Batch> Batches(string repo, List<RepoFile> files, out int skipped)
     {
-        var batches = new List<string>();
+        var batches = new List<Batch>();
         var sb = new StringBuilder();
+        var names = new List<string>();
         int total = 0;
         skipped = 0;
         foreach (RepoFile file in Order(files))
@@ -208,15 +237,95 @@ public static class RequirementScan
             string piece = "\n### " + file.Path + "\n```\n" + text + "\n```\n";
             if (sb.Length + piece.Length > BatchChars && sb.Length > 0)
             {
-                batches.Add(sb.ToString());
+                batches.Add(new Batch { Text = sb.ToString(), Files = names });
                 sb.Clear();
+                names = new List<string>();
             }
             sb.Append(piece);
+            names.Add(file.Path);
             total += piece.Length;
         }
         if (sb.Length > 0)
-            batches.Add(sb.ToString());
+            batches.Add(new Batch { Text = sb.ToString(), Files = names });
         return batches;
+    }
+
+    /// <summary>模型一次要等很久。每 20 秒记一行，页面上能看出还在等，不是卡住了。</summary>
+    static async Task<ModelReply> WaitAsk(AskModel ask, ModelRequest req, string purpose, Action<string> log, string waiting, CancellationToken ct)
+    {
+        Task<ModelReply> call = ask(req, purpose, ct);
+        var sw = Stopwatch.StartNew();
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(20));
+        while (!call.IsCompleted)
+        {
+            Task<bool> tick = timer.WaitForNextTickAsync(ct).AsTask();
+            if (await Task.WhenAny(call, tick) == call)
+            {
+                _ = tick.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                break;
+            }
+            try
+            {
+                if (!await tick)
+                    break;
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            log(waiting + "，已等 " + Dur(sw.Elapsed));
+        }
+        return await call;
+    }
+
+    static void Mark(Action<ScanPace> pace, int step, int steps, string text, int? eta) =>
+        pace?.Invoke(new ScanPace { Step = step, Steps = steps, Text = text, EtaSeconds = eta });
+
+    static int? Eta(List<double> took, int remaining)
+    {
+        if (remaining <= 0)
+            return 0;
+        if (took == null || took.Count == 0)
+            return null;
+        return (int)Math.Round(took.Average() * remaining);
+    }
+
+    static string NameList(List<string> files)
+    {
+        if (files == null || files.Count == 0)
+            return "";
+        int show = Math.Min(6, files.Count);
+        string names = string.Join("、", files.Take(show));
+        if (files.Count > show)
+            names += " 等 " + files.Count.ToString() + " 个";
+        return names;
+    }
+
+    static string Tokens(ModelReply reply)
+    {
+        if (reply == null || (reply.Input <= 0 && reply.Output <= 0))
+            return "";
+        return "（读入 " + reply.Input.ToString() + "，写出 " + reply.Output.ToString() + "）";
+    }
+
+    static string Dur(TimeSpan t)
+    {
+        int s = (int)Math.Round(t.TotalSeconds);
+        if (s < 60)
+            return s.ToString() + " 秒";
+        int m = s / 60;
+        int r = s % 60;
+        if (m < 60)
+            return r == 0 ? m.ToString() + " 分钟" : m.ToString() + " 分 " + r.ToString() + " 秒";
+        int h = m / 60;
+        m %= 60;
+        return m == 0 ? h.ToString() + " 小时" : h.ToString() + " 小时 " + m.ToString() + " 分";
+    }
+
+    sealed class Batch
+    {
+        public string Text = "";
+        public List<string> Files = new();
     }
 
     /// <summary>说明文档和入口放前面，测试放后面。同一个目录的文件挨在一起，模型更容易看出是一件事。</summary>
@@ -361,4 +470,13 @@ public sealed class ScanOutcome
     public string Error { get; set; }
     public long Input { get; set; }
     public long Output { get; set; }
+}
+
+/// <summary>理解项目做到哪一步。EtaSeconds 为 null 表示还估不出剩余时间。</summary>
+public sealed class ScanPace
+{
+    public int Step { get; set; }
+    public int Steps { get; set; }
+    public string Text { get; set; } = "";
+    public int? EtaSeconds { get; set; }
 }

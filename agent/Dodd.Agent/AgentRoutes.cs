@@ -345,9 +345,10 @@ static class AgentRoutes
             try
             {
                 AskModel ask = (req, purpose, token) => Ask(state, req, purpose, body.Actor, token);
+                void Pace(ScanPace p) => state.Board.Pace(p.Step, p.Steps, p.Text, p.EtaSeconds);
                 outcome = kind == "起草需求"
-                    ? await RequirementScan.Draft(state.Repo, body.DocsRoot, ask, state.Board.Line, ct)
-                    : await RequirementScan.Understand(state.Repo, body.DocsRoot, ask, state.Board.Line, ct);
+                    ? await RequirementScan.Draft(state.Repo, body.DocsRoot, ask, state.Board.Line, ct, Pace)
+                    : await RequirementScan.Understand(state.Repo, body.DocsRoot, ask, state.Board.Line, ct, Pace);
             }
             catch (OperationCanceledException)
             {
@@ -448,7 +449,7 @@ static class AgentRoutes
         ChatStore.Save(state);
     }
 
-    /// <summary>问模型：平台算力交给协作服务去问（它按实际用量扣额度），本公司密钥就在这台机器上直接问。</summary>
+    /// <summary>问模型。平台算力交给协作服务：Claude 和 Cursor 由开发服务器执行，其余用协作服务上的密钥。本公司密钥就在这台机器上直接问。</summary>
     static async Task<ModelReply> Ask(AgentState state, ModelRequest req, string purpose, string actor, CancellationToken ct)
     {
         if (state.Compute == "platform")
@@ -480,6 +481,130 @@ static class AgentRoutes
         if (string.IsNullOrWhiteSpace(req.Model))
             req.Model = state.Model;
         return await ModelClient.Complete(state.Http, req, ct);
+    }
+
+    static bool OnMachine(string provider) => provider is "claude" or "cursor";
+
+    public static bool CommandOnPath(string file)
+    {
+        string path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (string dir in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (File.Exists(Path.Combine(dir, file)))
+                return true;
+            if (OperatingSystem.IsWindows() && File.Exists(Path.Combine(dir, file + ".exe")))
+                return true;
+        }
+        return false;
+    }
+
+    static bool CliHere(string provider)
+    {
+        return provider switch
+        {
+            "claude" => CommandOnPath("claude"),
+            "cursor" => CommandOnPath("agent"),
+            _ => false,
+        };
+    }
+
+    /// <summary>在开发机上跑命令。先向协作服务预留额度，失败或中断就退回，成功再按用量结算。</summary>
+    static async Task<ModelReply> AskHere(AgentState state, ModelRequest req, string purpose, string actor, CancellationToken ct)
+    {
+        if (!CliHere(state.Provider))
+            return new ModelReply { Error = "开发机上还没有可用的命令" };
+        req.Provider = state.Provider;
+        req.ApiKey = "";
+        req.BaseUrl = "";
+        if (string.IsNullOrWhiteSpace(req.Model))
+            req.Model = state.Model;
+        req.WorkDir = state.Repo ?? "";
+        long guess = Math.Max(1, ((req.System ?? "").Length + (req.Turns ?? new List<ModelTurn>()).Sum(t => (t.Text ?? "").Length)) / 3);
+        int cap = req.MaxTokens > 0 ? req.MaxTokens : ModelRequest.MaxOutput;
+        string hold = await Hold(state, guess + cap, ct);
+        if (hold == null)
+            return new ModelReply { Error = state.LastHoldError ?? "平台算力暂不可用" };
+        ModelReply reply;
+        try
+        {
+            reply = await ModelClient.Complete(state.Http, req, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            await Release(state, hold, CancellationToken.None);
+            throw;
+        }
+        if (!string.IsNullOrEmpty(reply.Error))
+        {
+            await Release(state, hold, CancellationToken.None);
+            return reply;
+        }
+        if (reply.Input <= 0)
+            reply.Input = guess;
+        if (reply.Output <= 0)
+            reply.Output = Math.Max(1, (reply.Text ?? "").Length / 3);
+        await Settle(state, hold, reply, purpose, actor, ct);
+        return reply;
+    }
+
+    static async Task<string> Hold(AgentState state, long estimate, CancellationToken ct)
+    {
+        state.LastHoldError = null;
+        HttpResponseMessage res;
+        try
+        {
+            res = await state.Http.PostAsJsonAsync(state.Server + "/api/agent/hold", new { token = state.Token, estimate }, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            state.LastHoldError = "连不上协作服务：" + ex.Message;
+            return null;
+        }
+        string json = await res.Content.ReadAsStringAsync(ct);
+        using JsonDocument doc = ParseOrEmpty(json);
+        JsonElement root = doc.RootElement;
+        if (!res.IsSuccessStatusCode)
+        {
+            state.LastHoldError = root.TryGetProperty("error", out JsonElement e) ? e.GetString() : "平台算力调用失败（" + (int)res.StatusCode + "）";
+            return null;
+        }
+        string hold = root.TryGetProperty("hold", out JsonElement h) ? h.GetString() : "";
+        if (hold.Length == 0)
+            state.LastHoldError = "协作服务没有返回预留编号";
+        return hold.Length == 0 ? null : hold;
+    }
+
+    static async Task Settle(AgentState state, string hold, ModelReply reply, string purpose, string actor, CancellationToken ct)
+    {
+        try
+        {
+            await state.Http.PostAsJsonAsync(state.Server + "/api/agent/settle", new
+            {
+                token = state.Token,
+                hold,
+                input = reply.Input,
+                output = reply.Output,
+                model = reply.Model,
+                purpose,
+                actor,
+            }, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception)
+        {
+        }
+    }
+
+    static async Task Release(AgentState state, string hold, CancellationToken ct)
+    {
+        try
+        {
+            await state.Http.PostAsJsonAsync(state.Server + "/api/agent/release", new { token = state.Token, hold }, ct);
+        }
+        catch (Exception)
+        {
+        }
     }
 
     static bool ModelReady(AgentState state, out string why)

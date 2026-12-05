@@ -25,6 +25,8 @@ public sealed class ModelRequest
     public string BaseUrl { get; set; } = "";
     public string ApiKey { get; set; } = "";
     public string Model { get; set; } = "";
+    /// <summary>开发机仓库根。命令在这个目录里跑。空着就用代理自己的工作目录。</summary>
+    public string WorkDir { get; set; } = "";
     public string System { get; set; } = "";
     public List<ModelTurn> Turns { get; set; } = new();
     /// <summary>这一次最多回多少 token。0 表示按默认上限。</summary>
@@ -60,6 +62,8 @@ public static class ModelClient
         string provider = (req.Provider ?? "").Trim().ToLowerInvariant();
         if (provider == "cursor")
             return await Cursor(req, ct);
+        if (provider == "claude" && string.IsNullOrWhiteSpace(req.ApiKey))
+            return await ClaudeCli(req, ct);
         if (string.IsNullOrWhiteSpace(req.ApiKey))
             return new ModelReply { Error = "这台机器上还没有模型密钥" };
         return provider switch
@@ -173,19 +177,34 @@ public static class ModelClient
 
     static async Task<ModelReply> Cursor(ModelRequest req, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(req.ApiKey))
-            return new ModelReply { Error = "这台机器上还没有 CURSOR_API_KEY" };
-        var psi = new System.Diagnostics.ProcessStartInfo("agent")
+        string file = CommandPath("agent") ?? CommandPath("cursor-agent");
+        if (file == null)
+            return new ModelReply { Error = "这台机器上没有 Cursor 的 agent 命令" };
+        var psi = new System.Diagnostics.ProcessStartInfo(file)
         {
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
         };
-        psi.Environment["CURSOR_API_KEY"] = req.ApiKey;
+        bool inRepo = UseWorkDir(psi, req.WorkDir);
+        if (!inRepo)
+        {
+            string scratch = Path.Combine(Path.GetTempPath(), "dodd-model");
+            Directory.CreateDirectory(scratch);
+            psi.WorkingDirectory = scratch;
+        }
+        if (!string.IsNullOrWhiteSpace(req.ApiKey))
+            psi.Environment["CURSOR_API_KEY"] = req.ApiKey;
         psi.ArgumentList.Add("-p");
+        psi.ArgumentList.Add("--trust");
         psi.ArgumentList.Add("--output-format");
         psi.ArgumentList.Add("text");
+        if (!inRepo)
+        {
+            psi.ArgumentList.Add("--mode");
+            psi.ArgumentList.Add("ask");
+        }
         if (!string.IsNullOrWhiteSpace(req.Model))
         {
             psi.ArgumentList.Add("--model");
@@ -210,8 +229,117 @@ public static class ModelClient
             await p.WaitForExitAsync(ct);
             if (p.ExitCode != 0)
                 return new ModelReply { Error = string.IsNullOrWhiteSpace(err) ? "Cursor 没有完成" : err.Trim() };
-            return new ModelReply { Text = text, Model = "cursor" };
+            return new ModelReply { Text = text, Model = string.IsNullOrWhiteSpace(req.Model) ? "cursor" : req.Model };
         }
+    }
+
+    /// <summary>没有密钥时用这台机器上已经登录的 claude 命令。只取文字，不让它自己改仓库。</summary>
+    static async Task<ModelReply> ClaudeCli(ModelRequest req, CancellationToken ct)
+    {
+        string file = CommandPath("claude");
+        if (file == null)
+            return new ModelReply { Error = "这台机器上没有 claude 命令" };
+        var psi = new System.Diagnostics.ProcessStartInfo(file)
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        UseWorkDir(psi, req.WorkDir);
+        psi.ArgumentList.Add("-p");
+        psi.ArgumentList.Add("--output-format");
+        psi.ArgumentList.Add("json");
+        psi.ArgumentList.Add("--tools");
+        psi.ArgumentList.Add("");
+        psi.ArgumentList.Add("--restricted");
+        if (!string.IsNullOrWhiteSpace(req.Model))
+        {
+            psi.ArgumentList.Add("--model");
+            psi.ArgumentList.Add(req.Model);
+        }
+        System.Diagnostics.Process p;
+        try { p = System.Diagnostics.Process.Start(psi); }
+        catch (Exception)
+        {
+            return new ModelReply { Error = "这台机器上没有 claude 命令" };
+        }
+        using (p)
+        {
+            var sb = new StringBuilder();
+            sb.Append(req.System).Append("\n\n");
+            foreach (ModelTurn turn in req.Turns ?? new List<ModelTurn>())
+                sb.Append(turn.Role).Append("：").Append(turn.Text).Append("\n");
+            await p.StandardInput.WriteAsync(sb.ToString().AsMemory(), ct);
+            p.StandardInput.Close();
+            string text = await p.StandardOutput.ReadToEndAsync(ct);
+            string err = await p.StandardError.ReadToEndAsync(ct);
+            await p.WaitForExitAsync(ct);
+            return ReadClaude(text, err, p.ExitCode, req.Model);
+        }
+    }
+
+    static ModelReply ReadClaude(string stdout, string stderr, int exit, string model)
+    {
+        string raw = (stdout ?? "").Trim();
+        int start = raw.IndexOf('{');
+        int end = raw.LastIndexOf('}');
+        if (start >= 0 && end > start)
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(raw[start..(end + 1)]);
+                JsonElement root = doc.RootElement;
+                bool failed = root.TryGetProperty("is_error", out JsonElement flag) && flag.ValueKind == JsonValueKind.True;
+                string result = root.TryGetProperty("result", out JsonElement body) && body.ValueKind == JsonValueKind.String ? body.GetString() ?? "" : "";
+                if (failed)
+                    return new ModelReply { Error = result.Length > 0 ? result : (string.IsNullOrWhiteSpace(stderr) ? "Claude 没有完成" : stderr.Trim()) };
+                long input = 0;
+                long output = 0;
+                if (root.TryGetProperty("usage", out JsonElement usage) && usage.ValueKind == JsonValueKind.Object)
+                {
+                    input = Num(usage, "input_tokens") + Num(usage, "cache_creation_input_tokens") + Num(usage, "cache_read_input_tokens");
+                    output = Num(usage, "output_tokens");
+                }
+                return new ModelReply { Text = result, Input = input, Output = output, Model = string.IsNullOrWhiteSpace(model) ? "claude" : model };
+            }
+            catch (JsonException)
+            {
+            }
+        }
+        if (exit != 0)
+            return new ModelReply { Error = string.IsNullOrWhiteSpace(stderr) ? "Claude 没有完成" : stderr.Trim() };
+        return new ModelReply { Text = raw, Model = string.IsNullOrWhiteSpace(model) ? "claude" : model };
+    }
+
+    static bool UseWorkDir(System.Diagnostics.ProcessStartInfo psi, string dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+            return false;
+        psi.WorkingDirectory = dir;
+        return true;
+    }
+
+    /// <summary>先看 PATH，再看用户目录下的 ~/.local/bin。返回可执行文件的绝对路径。</summary>
+    public static string CommandPath(string name)
+    {
+        string path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (string dir in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string full = Path.Combine(dir, name);
+            if (File.Exists(full))
+                return full;
+            if (OperatingSystem.IsWindows() && File.Exists(full + ".exe"))
+                return full + ".exe";
+        }
+        string home = Environment.GetEnvironmentVariable("HOME") ?? "";
+        if (home.Length > 0)
+        {
+            string local = Path.Combine(home, ".local", "bin", name);
+            if (File.Exists(local))
+                return local;
+        }
+        return null;
     }
 
     static List<ModelImage> Pictures(ModelTurn turn)
@@ -228,6 +356,13 @@ public static class ModelClient
         if (list.Count == 0 && !string.IsNullOrEmpty(turn.ImageBase64))
             list.Add(new ModelImage { Media = turn.ImageMedia, Data = turn.ImageBase64 });
         return list;
+    }
+
+    static long Num(JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out JsonElement n))
+            return 0;
+        return n.TryGetInt64(out long v) ? v : 0;
     }
 
     static long Long(JsonElement root, string obj, string name)

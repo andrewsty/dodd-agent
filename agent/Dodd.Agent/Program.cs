@@ -70,6 +70,7 @@ static async Task HelloLoop(AgentState state, HttpClient server, ILogger log, Ca
                 repo = state.Repo,
                 aiProvider = state.Provider,
                 aiReady = AiReady(state),
+                localCli = new { claude = AgentRoutes.CommandOnPath("claude"), cursor = AgentRoutes.CommandOnPath("agent") },
                 roots = roots?.Select(r => new { path = r.Path, exists = r.Exists }),
                 release = new
                 {
@@ -299,6 +300,7 @@ sealed class AgentState
     public string BaseUrl = "";
     public bool PlatformReady;
     public string PlatformNote = "";
+    public string LastHoldError;
     public Dictionary<string, string> Env = new();
     public HttpClient Http;
     public readonly JobBoard Board = new();
