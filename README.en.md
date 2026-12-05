@@ -8,6 +8,8 @@ Requirements stay in Markdown. The agent edits the git repository locally, commi
 
 Collaboration service: [dodd.botai.top](http://dodd.botai.top/). After a company administrator signs in, Agent download offers a build for each system, or this repository to compile locally.
 
+The collaboration service runs in a compliant environment. Developers and business specialists work together there, and Claude and Codex stay usable from regions where those services are not directly available. With platform compute, the model call goes out from this service.
+
 ## What the agent does
 
 One running agent serves one project. `DODD_AGENT_REPO` points at that project's repository, `DODD_AGENT_TOKEN` is the project passphrase, and `DODD_SERVER_URL` is the collaboration service. A company with several projects starts several processes.
